@@ -194,10 +194,11 @@ Loki:
 - index statistics and volume queries;
 - readiness and build information.
 
-For scopes with multiple selector branches, raw log queries and label discovery
-are fanned out and merged within a 64 MiB response budget. Loki index statistics
-and volume endpoints are denied for multi-branch scopes because summing branch
-responses would double-count streams that match more than one branch.
+For scopes with multiple selector branches, raw log queries, label discovery,
+and index statistics are fanned out and merged within a 64 MiB response budget.
+Index statistics are estimates and can overcount streams that match more than
+one branch. Loki index volume endpoints are denied for multi-branch scopes
+because their grouped results cannot be merged without the same ambiguity.
 `absent_over_time` is also denied for multi-branch PromQL and LogQL policies;
 branch-wise absence is not equivalent to absence across the allowed union.
 

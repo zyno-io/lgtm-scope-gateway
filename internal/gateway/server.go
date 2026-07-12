@@ -32,6 +32,7 @@ const (
 	mergeNone fanoutMergeKind = iota
 	mergeLokiStreams
 	mergeStringData
+	mergeLokiIndexStats
 )
 
 type rewritePlan struct {
@@ -350,12 +351,19 @@ func (s *Server) rewriteLoki(path, method string, parameters *requestParameters,
 		return s.rewriteLokiSingle(parameters, "query", false, rewrite.Selectors(enforced), mergeStringData, func(value string) ([]string, error) {
 			return rewrite.Loki(value, enforced)
 		})
-	case path == "/loki/api/v1/index/stats" || path == "/loki/api/v1/index/volume" || path == "/loki/api/v1/index/volume_range":
+	case path == "/loki/api/v1/index/stats":
+		if method != http.MethodGet {
+			return rewritePlan{}, errors.New("method not allowed")
+		}
+		return s.rewriteLokiSingle(parameters, "query", true, nil, mergeLokiIndexStats, func(value string) ([]string, error) {
+			return rewrite.Loki(value, enforced)
+		})
+	case path == "/loki/api/v1/index/volume" || path == "/loki/api/v1/index/volume_range":
 		if method != http.MethodGet {
 			return rewritePlan{}, errors.New("method not allowed")
 		}
 		if len(enforced) != 1 {
-			return rewritePlan{}, errors.New("loki index statistics and volume endpoints are unsupported with OR policies")
+			return rewritePlan{}, errors.New("loki index volume endpoints are unsupported with OR policies")
 		}
 		err := s.rewriteSingle(parameters, "query", true, func(value string) (string, error) {
 			values, err := rewrite.Loki(value, enforced)
