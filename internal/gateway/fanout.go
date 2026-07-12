@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httputil"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,8 +64,9 @@ func (r *limitedResponseRecorder) Flush() {}
 type lokiEnvelope struct {
 	Status string `json:"status"`
 	Data   struct {
-		ResultType string          `json:"resultType"`
-		Result     json.RawMessage `json:"result"`
+		ResultType    string          `json:"resultType"`
+		Result        json.RawMessage `json:"result"`
+		EncodingFlags []string        `json:"encodingFlags"`
 	} `json:"data"`
 }
 
@@ -121,6 +124,8 @@ func (s *Server) serveFanout(w http.ResponseWriter, request *http.Request, proxy
 		body, err = mergeLokiStreamResponses(responses, parameters)
 	case mergeStringData:
 		body, err = mergeStringDataResponses(responses)
+	case mergeLokiIndexStats:
+		body, err = mergeLokiIndexStatsResponses(responses)
 	default:
 		err = fmt.Errorf("unknown fanout merge kind %d", plan.merge)
 	}
@@ -134,16 +139,64 @@ func (s *Server) serveFanout(w http.ResponseWriter, request *http.Request, proxy
 	_, _ = w.Write(body)
 }
 
+type lokiIndexStats struct {
+	Streams uint64 `json:"streams"`
+	Chunks  uint64 `json:"chunks"`
+	Bytes   uint64 `json:"bytes"`
+	Entries uint64 `json:"entries"`
+}
+
+func mergeLokiIndexStatsResponses(responses []bufferedUpstreamResponse) ([]byte, error) {
+	var result lokiIndexStats
+	for _, response := range responses {
+		var branch lokiIndexStats
+		if err := json.Unmarshal(response.body, &branch); err != nil {
+			return nil, fmt.Errorf("decode Loki index statistics response: %w", err)
+		}
+		var ok bool
+		result.Streams, ok = addUint64(result.Streams, branch.Streams)
+		if !ok {
+			return nil, fmt.Errorf("merge Loki index statistics: streams overflow")
+		}
+		result.Chunks, ok = addUint64(result.Chunks, branch.Chunks)
+		if !ok {
+			return nil, fmt.Errorf("merge Loki index statistics: chunks overflow")
+		}
+		result.Bytes, ok = addUint64(result.Bytes, branch.Bytes)
+		if !ok {
+			return nil, fmt.Errorf("merge Loki index statistics: bytes overflow")
+		}
+		result.Entries, ok = addUint64(result.Entries, branch.Entries)
+		if !ok {
+			return nil, fmt.Errorf("merge Loki index statistics: entries overflow")
+		}
+	}
+	return json.Marshal(result)
+}
+
+func addUint64(left, right uint64) (uint64, bool) {
+	if right > math.MaxUint64-left {
+		return 0, false
+	}
+	return left + right, true
+}
+
 func mergeLokiStreamResponses(responses []bufferedUpstreamResponse, parameters *requestParameters) ([]byte, error) {
 	entries := make([]lokiEntry, 0)
 	seen := make(map[string]struct{})
-	for _, response := range responses {
+	var encodingFlags []string
+	for index, response := range responses {
 		var envelope lokiEnvelope
 		if err := json.Unmarshal(response.body, &envelope); err != nil {
 			return nil, fmt.Errorf("decode Loki response: %w", err)
 		}
 		if envelope.Status != "success" || envelope.Data.ResultType != "streams" {
 			return nil, fmt.Errorf("expected a successful streams response, got status %q and result type %q", envelope.Status, envelope.Data.ResultType)
+		}
+		if index == 0 {
+			encodingFlags = append([]string(nil), envelope.Data.EncodingFlags...)
+		} else if !slices.Equal(encodingFlags, envelope.Data.EncodingFlags) {
+			return nil, fmt.Errorf("loki fanout responses have inconsistent encoding flags")
 		}
 		var streams []lokiStream
 		if err := json.Unmarshal(envelope.Data.Result, &streams); err != nil {
@@ -220,13 +273,14 @@ func mergeLokiStreamResponses(responses []bufferedUpstreamResponse, parameters *
 	for _, key := range streamOrder {
 		streams = append(streams, *streamsByKey[key])
 	}
-	return json.Marshal(map[string]any{
-		"status": "success",
-		"data": map[string]any{
-			"resultType": "streams",
-			"result":     streams,
-		},
-	})
+	data := map[string]any{
+		"resultType": "streams",
+		"result":     streams,
+	}
+	if len(encodingFlags) > 0 {
+		data["encodingFlags"] = encodingFlags
+	}
+	return json.Marshal(map[string]any{"status": "success", "data": data})
 }
 
 func mergeStringDataResponses(responses []bufferedUpstreamResponse) ([]byte, error) {

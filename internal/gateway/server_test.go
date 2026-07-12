@@ -338,6 +338,56 @@ func TestORScopeFansOutAndDeduplicatesLokiStreams(t *testing.T) {
 	}
 }
 
+func TestORScopePreservesLokiCategorizedLabelsEncoding(t *testing.T) {
+	gateway, captures := newORTestGateway(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data": map[string]any{
+				"resultType":    "streams",
+				"encodingFlags": []string{"categorize-labels"},
+				"result": []any{
+					map[string]any{
+						"stream": map[string]string{"app": "api"},
+						"values": []any{
+							[]any{"100", "line", map[string]any{
+								"structuredMetadata": map[string]string{"trace_id": "abc"},
+							}},
+						},
+					},
+				},
+			},
+		})
+	})
+	request := httptest.NewRequest(http.MethodGet, "/loki/loki/api/v1/query_range?query=%7Bapp%3D%22api%22%7D", nil)
+	request.Header.Set("X-Loki-Response-Encoding-Flags", "categorize-labels")
+	authorizeRequest(request, "alice@example.com")
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	for range 2 {
+		<-captures
+	}
+	var payload struct {
+		Data struct {
+			EncodingFlags []string `json:"encodingFlags"`
+			Result        []struct {
+				Values [][]json.RawMessage `json:"values"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(payload.Data.EncodingFlags) != "[categorize-labels]" {
+		t.Fatalf("encoding flags = %v", payload.Data.EncodingFlags)
+	}
+	if len(payload.Data.Result) != 1 || len(payload.Data.Result[0].Values) != 1 || len(payload.Data.Result[0].Values[0]) != 3 {
+		t.Fatalf("categorized stream entry was not preserved: %#v", payload.Data.Result)
+	}
+}
+
 func TestORScopeFansOutPostLokiQuery(t *testing.T) {
 	gateway, captures := newORTestGateway(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"streams","result":[]}}`))
@@ -359,19 +409,30 @@ func TestORScopeFansOutPostLokiQuery(t *testing.T) {
 	}
 }
 
-func TestORScopeRejectsLokiIndexStatistics(t *testing.T) {
-	gateway, captures := newORTestGateway(t, nil)
+func TestORScopeFansOutAndMergesLokiIndexStatistics(t *testing.T) {
+	gateway, captures := newORTestGateway(t, func(w http.ResponseWriter, request *http.Request) {
+		if strings.Contains(request.URL.Query().Get("query"), "customer-cluster") {
+			_, _ = w.Write([]byte(`{"streams":2,"chunks":3,"bytes":5,"entries":7}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"streams":11,"chunks":13,"bytes":17,"entries":19}`))
+	})
 	request := httptest.NewRequest(http.MethodGet, "/loki/loki/api/v1/index/stats?query=%7Bapp%3D%22api%22%7D", nil)
 	authorizeRequest(request, "alice@example.com")
 	response := httptest.NewRecorder()
 	gateway.ServeHTTP(response, request)
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", response.Code)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
-	select {
-	case captured := <-captures:
-		t.Fatalf("unsupported request reached upstream: %#v", captured)
-	default:
+	for range 2 {
+		<-captures
+	}
+	var payload lokiIndexStats
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload != (lokiIndexStats{Streams: 13, Chunks: 16, Bytes: 22, Entries: 26}) {
+		t.Fatalf("merged statistics = %#v", payload)
 	}
 }
 
