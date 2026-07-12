@@ -1,0 +1,45 @@
+server:
+  listen_address: ":8080"
+  request_timeout: 60s
+  shutdown_timeout: 10s
+  max_body_bytes: 1048576
+  max_query_bytes: 65536
+  max_concurrent_requests_per_scope: 8
+
+authentication:
+  identity_header: X-Grafana-User
+  token_header: X-LGTM-Gateway-Token
+  token_env: LGTM_GATEWAY_TOKEN
+
+backends:
+  loki:
+    path_prefix: /loki
+    upstream: http://loki-gateway.lgtm.svc.cluster.local
+  mimir:
+    path_prefix: /mimir
+    upstream: http://mimir-gateway.lgtm.svc.cluster.local/prometheus
+
+# When present, these matchers are mandatory for every authorized principal.
+globals:
+  matchers:
+    - label: cluster
+      operator: "="
+      value: s24-ova-cushost-k3s-0
+
+# Grafana usernames are matched exactly. Unknown principals are denied.
+principals:
+  alice@acme.example: acme
+  bob@acme.example: acme
+  someone@jgg.example: jgg
+
+scopes:
+  acme:
+    matchers:
+      - label: namespace
+        operator: "=~"
+        value: "^(?:c-acme|c-acme-nonprod)$"
+  jgg:
+    matchers:
+      - label: namespace
+        operator: "=~"
+        value: "^(?:c-jgg|c-jgg-staging)$"

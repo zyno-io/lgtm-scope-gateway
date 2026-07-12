@@ -1,0 +1,10 @@
+LGTM Scope Gateway
+Copyright 2026 LGTM Scope Gateway contributors
+
+Licensed under the GNU Affero General Public License, version 3 or (at your
+option) any later version.
+
+This program uses Grafana Loki's LogQL parser, licensed under the GNU Affero
+General Public License, and the Prometheus PromQL parser, licensed under the
+Apache License 2.0. Third-party dependency license and copyright notices remain
+the property of their respective authors.
