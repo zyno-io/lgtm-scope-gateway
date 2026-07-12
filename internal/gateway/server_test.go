@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -151,6 +152,152 @@ func TestLabelDiscoveryGetsDefaultSelector(t *testing.T) {
 	}
 }
 
+func TestORScopeExpandsMimirLabelDiscovery(t *testing.T) {
+	gateway, captures := newORTestGateway(t, nil)
+	request := httptest.NewRequest(http.MethodGet, "/mimir/api/v1/labels", nil)
+	authorizeRequest(request, "alice@example.com")
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	captured := <-captures
+	selectors := captured.query["match[]"]
+	if len(selectors) != 2 {
+		t.Fatalf("match[] count = %d, want 2", len(selectors))
+	}
+	if !strings.Contains(selectors[0], "cluster=\"customer-cluster\"") || !strings.Contains(selectors[1], "service_name=\"scribe\"") {
+		t.Fatalf("expanded selectors = %#v", selectors)
+	}
+}
+
+func TestORScopeRewritesMimirQueryAsUnion(t *testing.T) {
+	gateway, captures := newORTestGateway(t, nil)
+	request := httptest.NewRequest(http.MethodGet, "/mimir/api/v1/query?query=sum%28rate%28http_requests_total%5B5m%5D%29%29", nil)
+	authorizeRequest(request, "alice@example.com")
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	captured := <-captures
+	query := captured.query.Get("query")
+	if !strings.Contains(query, "cluster=\"customer-cluster\"") || !strings.Contains(query, "service_name=\"scribe\"") || !strings.Contains(query, " or ") {
+		t.Fatalf("rewritten query = %q", query)
+	}
+}
+
+func TestORScopeFansOutAndMergesLokiLabels(t *testing.T) {
+	gateway, captures := newORTestGateway(t, func(w http.ResponseWriter, request *http.Request) {
+		query := request.URL.Query().Get("query")
+		data := []string{"shared"}
+		if strings.Contains(query, "customer-cluster") {
+			data = append(data, "cluster", "namespace")
+		} else {
+			data = append(data, "service_name", "appId")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": data})
+	})
+	request := httptest.NewRequest(http.MethodGet, "/loki/loki/api/v1/labels", nil)
+	authorizeRequest(request, "alice@example.com")
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	for range 2 {
+		<-captures
+	}
+	var payload struct {
+		Data []string `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(payload.Data) != "[appId cluster namespace service_name shared]" {
+		t.Fatalf("merged labels = %v", payload.Data)
+	}
+}
+
+func TestORScopeFansOutAndDeduplicatesLokiStreams(t *testing.T) {
+	gateway, captures := newORTestGateway(t, func(w http.ResponseWriter, request *http.Request) {
+		query := request.URL.Query().Get("query")
+		values := [][]string{{"200", "shared"}}
+		if strings.Contains(query, "customer-cluster") {
+			values = append(values, []string{"300", "cluster"})
+		} else {
+			values = append(values, []string{"100", "service"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "success",
+			"data": map[string]any{
+				"resultType": "streams",
+				"result":     []any{map[string]any{"stream": map[string]string{"app": "api"}, "values": values}},
+			},
+		})
+	})
+	request := httptest.NewRequest(http.MethodGet, "/loki/loki/api/v1/query_range?query=%7Bapp%3D%22api%22%7D&direction=backward&limit=3", nil)
+	authorizeRequest(request, "alice@example.com")
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	for range 2 {
+		<-captures
+	}
+	var payload struct {
+		Data struct {
+			Result []struct {
+				Values [][]string `json:"values"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Data.Result) != 1 || fmt.Sprint(payload.Data.Result[0].Values) != "[[300 cluster] [200 shared] [100 service]]" {
+		t.Fatalf("merged streams = %#v", payload.Data.Result)
+	}
+}
+
+func TestORScopeFansOutPostLokiQuery(t *testing.T) {
+	gateway, captures := newORTestGateway(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"streams","result":[]}}`))
+	})
+	form := url.Values{"query": []string{"{app=\"api\"}"}}
+	request := httptest.NewRequest(http.MethodPost, "/loki/loki/api/v1/query_range", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	authorizeRequest(request, "alice@example.com")
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	for range 2 {
+		captured := <-captures
+		if captured.form.Get("query") == "" {
+			t.Fatal("fanout POST did not contain a form query")
+		}
+	}
+}
+
+func TestORScopeRejectsLokiIndexStatistics(t *testing.T) {
+	gateway, captures := newORTestGateway(t, nil)
+	request := httptest.NewRequest(http.MethodGet, "/loki/loki/api/v1/index/stats?query=%7Bapp%3D%22api%22%7D", nil)
+	authorizeRequest(request, "alice@example.com")
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", response.Code)
+	}
+	select {
+	case captured := <-captures:
+		t.Fatalf("unsupported request reached upstream: %#v", captured)
+	default:
+	}
+}
+
 func TestPostFormQueryIsScoped(t *testing.T) {
 	gateway, captures := newTestGateway(t)
 	form := url.Values{"query": []string{"rate(http_requests_total[5m])"}}
@@ -279,6 +426,35 @@ func TestScopeConcurrencyLimitFailsClosed(t *testing.T) {
 }
 
 func newTestGateway(t *testing.T) (http.Handler, <-chan capturedRequest) {
+	return newTestGatewayWithPolicy(t, `
+globals:
+  matchers:
+    - label: cluster
+      operator: "="
+      value: customer-cluster
+principals:
+  alice@example.com: acme
+scopes:
+  acme:
+    matchers:
+      - label: namespace
+        operator: "=~"
+        value: "^(?:c-acme|c-acme-nonprod)$"
+`, nil)
+}
+
+func newORTestGateway(t *testing.T, responder http.HandlerFunc) (http.Handler, <-chan capturedRequest) {
+	return newTestGatewayWithPolicy(t, `
+principals:
+  alice@example.com: acme
+scopes:
+  acme:
+    - '{cluster="customer-cluster",namespace=~"^c-acme(?:-staging)?$"}'
+    - '{service_name="scribe",appId=~"^com[.]example[.]app(?:-staging)?$"}'
+`, responder)
+}
+
+func newTestGatewayWithPolicy(t *testing.T, policy string, responder http.HandlerFunc) (http.Handler, <-chan capturedRequest) {
 	t.Helper()
 	captures := make(chan capturedRequest, 10)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -288,6 +464,10 @@ func newTestGateway(t *testing.T) (http.Handler, <-chan capturedRequest) {
 			query:   request.URL.Query(),
 			form:    request.PostForm,
 			headers: request.Header.Clone(),
+		}
+		if responder != nil {
+			responder(w, request)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"success","data":[]}`))
@@ -303,20 +483,8 @@ backends:
     upstream: %s
   mimir:
     upstream: %s/prometheus
-globals:
-  matchers:
-    - label: cluster
-      operator: "="
-      value: customer-cluster
-principals:
-  alice@example.com: acme
-scopes:
-  acme:
-    matchers:
-      - label: namespace
-        operator: "=~"
-        value: "^(?:c-acme|c-acme-nonprod)$"
-`, upstream.URL, upstream.URL)
+%s
+`, upstream.URL, upstream.URL, policy)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)

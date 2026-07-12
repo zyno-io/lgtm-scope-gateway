@@ -19,12 +19,8 @@ backends:
     path_prefix: /mimir
     upstream: http://mimir-gateway.lgtm.svc.cluster.local/prometheus
 
-# When present, these matchers are mandatory for every authorized principal.
-globals:
-  matchers:
-    - label: cluster
-      operator: "="
-      value: s24-ova-cushost-k3s-0
+# When present, this selector is ANDed into every branch of every scope.
+globals: '{environment="production"}'
 
 # Grafana usernames are matched exactly. Unknown principals are denied.
 principals:
@@ -34,12 +30,7 @@ principals:
 
 scopes:
   acme:
-    matchers:
-      - label: namespace
-        operator: "=~"
-        value: "^(?:c-acme|c-acme-nonprod)$"
+    - '{cluster="customer-cluster",namespace=~"^c-acme(?:-nonprod)?$"}'
   jgg:
-    matchers:
-      - label: namespace
-        operator: "=~"
-        value: "^(?:c-jgg|c-jgg-staging)$"
+    - '{cluster="s24-ova-cushost-k3s-0",namespace=~"^c-jgg(?:-staging)?$"}'
+    - '{service_name="scribe",appId=~"^com[.]cedarforgelabs[.]mycoinstack(?:-staging)?$"}'

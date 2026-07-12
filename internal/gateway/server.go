@@ -17,7 +17,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/prometheus/model/labels"
-
 	"github.com/zyno-io/lgtm-scope-gateway/internal/config"
 	"github.com/zyno-io/lgtm-scope-gateway/internal/policy"
 	"github.com/zyno-io/lgtm-scope-gateway/internal/rewrite"
@@ -26,6 +25,21 @@ import (
 const errorType = "lgtm-scope-gateway"
 
 const maxSelectorParameters = 32
+
+type fanoutMergeKind int
+
+const (
+	mergeNone fanoutMergeKind = iota
+	mergeLokiStreams
+	mergeStringData
+)
+
+type rewritePlan struct {
+	parameter string
+	values    []string
+	location  parameterLocation
+	merge     fanoutMergeKind
+}
 
 var strippedUpstreamHeaders = []string{
 	"Authorization",
@@ -144,8 +158,9 @@ func (s *Server) serve(w http.ResponseWriter, request *http.Request) {
 	defer s.releaseScope(scope.Name)
 
 	parameters, err := readRequestParameters(request, s.cfg.Server.MaxBodyBytes)
+	var plan rewritePlan
 	if err == nil {
-		err = s.rewriteRequest(backend, trimmedPath, request.Method, parameters, scope.Matchers)
+		plan, err = s.rewriteRequest(backend, trimmedPath, request.Method, parameters, scope.Selectors)
 	}
 	if err != nil {
 		s.metrics.requests.WithLabelValues(backend, "rejected").Inc()
@@ -153,7 +168,9 @@ func (s *Server) serve(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	parameters.commit()
+	if plan.merge == mergeNone {
+		parameters.commit()
+	}
 	request.URL.Path = trimmedPath
 	request.URL.RawPath = ""
 	request.Header.Del(s.cfg.Authentication.TokenHeader)
@@ -167,7 +184,11 @@ func (s *Server) serve(w http.ResponseWriter, request *http.Request) {
 	defer cancel()
 	request = request.WithContext(ctx)
 	recorder := &statusRecorder{ResponseWriter: w}
-	proxy.ServeHTTP(recorder, request)
+	if plan.merge == mergeNone {
+		proxy.ServeHTTP(recorder, request)
+	} else {
+		s.serveFanout(recorder, request, proxy, parameters, plan)
+	}
 	status := recorder.status
 	if status == 0 {
 		status = http.StatusOK
@@ -230,94 +251,107 @@ func (s *Server) authorize(request *http.Request) (string, policy.Resolved, bool
 	return identity, resolved, ok
 }
 
-func (s *Server) rewriteRequest(backend, path, method string, parameters *requestParameters, enforced []*labels.Matcher) error {
+func (s *Server) rewriteRequest(backend, path, method string, parameters *requestParameters, enforced [][]*labels.Matcher) (rewritePlan, error) {
 	switch backend {
 	case "mimir":
 		return s.rewriteMimir(path, method, parameters, enforced)
 	case "loki":
 		return s.rewriteLoki(path, method, parameters, enforced)
 	default:
-		return errors.New("unknown backend")
+		return rewritePlan{}, errors.New("unknown backend")
 	}
 }
 
-func (s *Server) rewriteMimir(path, method string, parameters *requestParameters, enforced []*labels.Matcher) error {
+func (s *Server) rewriteMimir(path, method string, parameters *requestParameters, enforced [][]*labels.Matcher) (rewritePlan, error) {
 	switch {
 	case path == "/api/v1/query" || path == "/api/v1/query_range" || path == "/api/v1/query_exemplars":
 		if method != http.MethodGet && method != http.MethodPost {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteSingle(parameters, "query", true, func(value string) (string, error) {
+		err := s.rewriteSingle(parameters, "query", true, func(value string) (string, error) {
 			return rewrite.PromQL(value, enforced)
 		})
+		return rewritePlan{}, err
 	case path == "/api/v1/series":
 		if method != http.MethodGet && method != http.MethodPost {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteManyOrDefault(parameters, "match[]", true, rewrite.Selector(enforced), func(value string) (string, error) {
+		err := s.rewriteManyOrDefault(parameters, "match[]", true, nil, func(value string) ([]string, error) {
 			return rewrite.PromSelector(value, enforced)
 		})
+		return rewritePlan{}, err
 	case path == "/api/v1/labels":
 		if method != http.MethodGet && method != http.MethodPost {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteManyOrDefault(parameters, "match[]", false, rewrite.Selector(enforced), func(value string) (string, error) {
+		err := s.rewriteManyOrDefault(parameters, "match[]", false, rewrite.Selectors(enforced), func(value string) ([]string, error) {
 			return rewrite.PromSelector(value, enforced)
 		})
+		return rewritePlan{}, err
 	case isPrometheusLabelValuesPath(path):
 		if method != http.MethodGet {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteManyOrDefault(parameters, "match[]", false, rewrite.Selector(enforced), func(value string) (string, error) {
+		err := s.rewriteManyOrDefault(parameters, "match[]", false, rewrite.Selectors(enforced), func(value string) ([]string, error) {
 			return rewrite.PromSelector(value, enforced)
 		})
+		return rewritePlan{}, err
 	case path == "/api/v1/status/buildinfo":
 		if method != http.MethodGet {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return nil
+		return rewritePlan{}, nil
 	default:
-		return fmt.Errorf("mimir endpoint %q is not allowed", path)
+		return rewritePlan{}, fmt.Errorf("mimir endpoint %q is not allowed", path)
 	}
 }
 
-func (s *Server) rewriteLoki(path, method string, parameters *requestParameters, enforced []*labels.Matcher) error {
+func (s *Server) rewriteLoki(path, method string, parameters *requestParameters, enforced [][]*labels.Matcher) (rewritePlan, error) {
 	switch {
 	case path == "/loki/api/v1/query" || path == "/loki/api/v1/query_range":
 		if method != http.MethodGet && method != http.MethodPost {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteSingle(parameters, "query", true, func(value string) (string, error) {
+		return s.rewriteLokiSingle(parameters, "query", true, nil, mergeLokiStreams, func(value string) ([]string, error) {
 			return rewrite.Loki(value, enforced)
 		})
 	case path == "/loki/api/v1/series":
 		if method != http.MethodGet && method != http.MethodPost {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteManyOrDefault(parameters, "match[]", true, rewrite.Selector(enforced), func(value string) (string, error) {
+		err := s.rewriteManyOrDefault(parameters, "match[]", true, nil, func(value string) ([]string, error) {
 			return rewrite.Loki(value, enforced)
 		})
+		return rewritePlan{}, err
 	case path == "/loki/api/v1/labels" || isLokiLabelValuesPath(path):
 		if method != http.MethodGet {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteSingleOrDefault(parameters, "query", rewrite.Selector(enforced), func(value string) (string, error) {
+		return s.rewriteLokiSingle(parameters, "query", false, rewrite.Selectors(enforced), mergeStringData, func(value string) ([]string, error) {
 			return rewrite.Loki(value, enforced)
 		})
 	case path == "/loki/api/v1/index/stats" || path == "/loki/api/v1/index/volume" || path == "/loki/api/v1/index/volume_range":
 		if method != http.MethodGet {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return s.rewriteSingle(parameters, "query", true, func(value string) (string, error) {
-			return rewrite.Loki(value, enforced)
+		if len(enforced) != 1 {
+			return rewritePlan{}, errors.New("loki index statistics and volume endpoints are unsupported with OR policies")
+		}
+		err := s.rewriteSingle(parameters, "query", true, func(value string) (string, error) {
+			values, err := rewrite.Loki(value, enforced)
+			if err != nil {
+				return "", err
+			}
+			return values[0], nil
 		})
+		return rewritePlan{}, err
 	case path == "/ready" || path == "/loki/api/v1/status/buildinfo":
 		if method != http.MethodGet {
-			return errors.New("method not allowed")
+			return rewritePlan{}, errors.New("method not allowed")
 		}
-		return nil
+		return rewritePlan{}, nil
 	default:
-		return fmt.Errorf("loki endpoint %q is not allowed", path)
+		return rewritePlan{}, fmt.Errorf("loki endpoint %q is not allowed", path)
 	}
 }
 
@@ -347,19 +381,46 @@ func (s *Server) rewriteSingle(parameters *requestParameters, name string, requi
 	return nil
 }
 
-func (s *Server) rewriteSingleOrDefault(parameters *requestParameters, name, defaultValue string, transform func(string) (string, error)) error {
-	_, location, exists, err := parameters.values(name)
+func (s *Server) rewriteLokiSingle(parameters *requestParameters, name string, required bool, defaultValues []string, merge fanoutMergeKind, transform func(string) ([]string, error)) (rewritePlan, error) {
+	values, location, exists, err := parameters.values(name)
 	if err != nil {
-		return err
+		return rewritePlan{}, err
 	}
 	if !exists {
-		parameters.replace(name, []string{defaultValue}, location)
-		return nil
+		if required {
+			return rewritePlan{}, fmt.Errorf("parameter %q is required", name)
+		}
+		if len(defaultValues) == 1 {
+			if len(defaultValues[0]) > s.cfg.Server.MaxQueryBytes {
+				return rewritePlan{}, fmt.Errorf("rewritten parameter %q exceeds %d bytes", name, s.cfg.Server.MaxQueryBytes)
+			}
+			parameters.replace(name, defaultValues, location)
+			return rewritePlan{}, nil
+		}
+		return validateFanoutPlan(name, defaultValues, location, merge, s.cfg.Server.MaxQueryBytes)
 	}
-	return s.rewriteSingle(parameters, name, true, transform)
+	value, err := singleValue(values, name, true)
+	if err != nil {
+		return rewritePlan{}, err
+	}
+	if len(value) > s.cfg.Server.MaxQueryBytes {
+		return rewritePlan{}, fmt.Errorf("parameter %q exceeds %d bytes", name, s.cfg.Server.MaxQueryBytes)
+	}
+	rewritten, err := transform(value)
+	if err != nil {
+		return rewritePlan{}, err
+	}
+	if len(rewritten) == 1 {
+		if len(rewritten[0]) > s.cfg.Server.MaxQueryBytes {
+			return rewritePlan{}, fmt.Errorf("rewritten parameter %q exceeds %d bytes", name, s.cfg.Server.MaxQueryBytes)
+		}
+		parameters.replace(name, rewritten, location)
+		return rewritePlan{}, nil
+	}
+	return validateFanoutPlan(name, rewritten, location, merge, s.cfg.Server.MaxQueryBytes)
 }
 
-func (s *Server) rewriteManyOrDefault(parameters *requestParameters, name string, required bool, defaultValue string, transform func(string) (string, error)) error {
+func (s *Server) rewriteManyOrDefault(parameters *requestParameters, name string, required bool, defaultValues []string, transform func(string) ([]string, error)) error {
 	values, location, exists, err := parameters.values(name)
 	if err != nil {
 		return err
@@ -368,7 +429,18 @@ func (s *Server) rewriteManyOrDefault(parameters *requestParameters, name string
 		if required {
 			return fmt.Errorf("parameter %q is required", name)
 		}
-		parameters.replace(name, []string{defaultValue}, location)
+		if len(defaultValues) > maxSelectorParameters {
+			return fmt.Errorf("rewritten parameter %q cannot contain more than %d values", name, maxSelectorParameters)
+		}
+		for _, value := range defaultValues {
+			if value == "" {
+				return fmt.Errorf("rewritten parameter %q cannot contain empty values", name)
+			}
+			if len(value) > s.cfg.Server.MaxQueryBytes {
+				return fmt.Errorf("rewritten parameter %q exceeds %d bytes", name, s.cfg.Server.MaxQueryBytes)
+			}
+		}
+		parameters.replace(name, defaultValues, location)
 		return nil
 	}
 	if len(values) == 0 {
@@ -385,17 +457,37 @@ func (s *Server) rewriteManyOrDefault(parameters *requestParameters, name string
 		if len(value) > s.cfg.Server.MaxQueryBytes {
 			return fmt.Errorf("parameter %q exceeds %d bytes", name, s.cfg.Server.MaxQueryBytes)
 		}
-		result, err := transform(value)
+		results, err := transform(value)
 		if err != nil {
 			return err
 		}
-		if len(result) > s.cfg.Server.MaxQueryBytes {
-			return fmt.Errorf("rewritten parameter %q exceeds %d bytes", name, s.cfg.Server.MaxQueryBytes)
+		for _, result := range results {
+			if len(result) > s.cfg.Server.MaxQueryBytes {
+				return fmt.Errorf("rewritten parameter %q exceeds %d bytes", name, s.cfg.Server.MaxQueryBytes)
+			}
+			rewritten = append(rewritten, result)
+			if len(rewritten) > maxSelectorParameters {
+				return fmt.Errorf("rewritten parameter %q cannot contain more than %d values", name, maxSelectorParameters)
+			}
 		}
-		rewritten = append(rewritten, result)
 	}
 	parameters.replace(name, rewritten, location)
 	return nil
+}
+
+func validateFanoutPlan(name string, values []string, location parameterLocation, merge fanoutMergeKind, maxQueryBytes int) (rewritePlan, error) {
+	if len(values) == 0 {
+		return rewritePlan{}, fmt.Errorf("rewritten parameter %q cannot be empty", name)
+	}
+	if len(values) > maxSelectorParameters {
+		return rewritePlan{}, fmt.Errorf("rewritten parameter %q cannot contain more than %d values", name, maxSelectorParameters)
+	}
+	for _, value := range values {
+		if len(value) > maxQueryBytes {
+			return rewritePlan{}, fmt.Errorf("rewritten parameter %q exceeds %d bytes", name, maxQueryBytes)
+		}
+	}
+	return rewritePlan{parameter: name, values: values, location: location, merge: merge}, nil
 }
 
 func (s *Server) newReverseProxy(backend string, upstream *url.URL) *httputil.ReverseProxy {

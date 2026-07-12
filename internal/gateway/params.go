@@ -97,6 +97,15 @@ func (p *requestParameters) commit() {
 	p.request.Header.Set("Content-Length", fmt.Sprintf("%d", len(encoded)))
 }
 
+func (p *requestParameters) clone(request *http.Request) *requestParameters {
+	return &requestParameters{
+		request: request,
+		query:   cloneValues(p.query),
+		form:    cloneValues(p.form),
+		hasForm: p.hasForm,
+	}
+}
+
 func (p *requestParameters) defaultLocation() parameterLocation {
 	if p.request.Method == http.MethodPost && p.hasForm {
 		return locationForm
@@ -118,4 +127,15 @@ func singleValue(values []string, name string, required bool) (string, error) {
 		return "", fmt.Errorf("parameter %q cannot be empty", name)
 	}
 	return values[0], nil
+}
+
+func cloneValues(values url.Values) url.Values {
+	if values == nil {
+		return nil
+	}
+	result := make(url.Values, len(values))
+	for name, entries := range values {
+		result[name] = append([]string(nil), entries...)
+	}
+	return result
 }

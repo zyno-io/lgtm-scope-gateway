@@ -13,6 +13,7 @@ import (
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	promql "github.com/prometheus/prometheus/promql/parser"
 	"gopkg.in/yaml.v3"
 )
 
@@ -27,6 +28,7 @@ const (
 	defaultMaxQueryBytes   = 64 << 10
 	defaultMaxConcurrency  = 8
 	minimumTokenBytes      = 32
+	maxPolicySelectors     = 8
 )
 
 var scopeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -69,13 +71,75 @@ type BackendConfig struct {
 }
 
 type PolicyConfig struct {
-	Matchers []MatcherConfig `yaml:"matchers"`
+	Selectors         []string            `yaml:"-"`
+	LegacyMatchers    []MatcherConfig     `yaml:"-"`
+	CompiledSelectors [][]*labels.Matcher `yaml:"-"`
 }
 
 type MatcherConfig struct {
 	Label    string `yaml:"label"`
 	Operator string `yaml:"operator"`
 	Value    string `yaml:"value"`
+}
+
+func (p *PolicyConfig) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var selector string
+		if err := node.Decode(&selector); err != nil {
+			return err
+		}
+		p.Selectors = []string{selector}
+		return nil
+	case yaml.SequenceNode:
+		return node.Decode(&p.Selectors)
+	case yaml.MappingNode:
+		seenFields := make(map[string]struct{}, len(node.Content)/2)
+		for i := 0; i < len(node.Content); i += 2 {
+			field := node.Content[i].Value
+			if field != "matchers" {
+				return fmt.Errorf("unknown policy field %q", field)
+			}
+			if _, exists := seenFields[field]; exists {
+				return fmt.Errorf("duplicate policy field %q", field)
+			}
+			seenFields[field] = struct{}{}
+			if err := validateLegacyMatcherNodes(node.Content[i+1]); err != nil {
+				return err
+			}
+			if err := node.Content[i+1].Decode(&p.LegacyMatchers); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return errors.New("policy must be a selector string or an array of selector strings")
+	}
+}
+
+func validateLegacyMatcherNodes(node *yaml.Node) error {
+	if node.Kind != yaml.SequenceNode {
+		return errors.New("policy matchers must be an array")
+	}
+	for i, matcher := range node.Content {
+		if matcher.Kind != yaml.MappingNode {
+			return fmt.Errorf("policy matcher %d must be a mapping", i)
+		}
+		seen := make(map[string]struct{}, len(matcher.Content)/2)
+		for j := 0; j < len(matcher.Content); j += 2 {
+			field := matcher.Content[j].Value
+			switch field {
+			case "label", "operator", "value":
+			default:
+				return fmt.Errorf("unknown matcher field %q", field)
+			}
+			if _, exists := seen[field]; exists {
+				return fmt.Errorf("duplicate matcher field %q", field)
+			}
+			seen[field] = struct{}{}
+		}
+	}
+	return nil
 }
 
 func Load(path string) (*Config, error) {
@@ -180,9 +244,19 @@ func (c *Config) validate() error {
 		return errors.New("backend path prefixes cannot overlap")
 	}
 
-	globalLabels, err := validatePolicy("globals", c.Globals, false)
+	globalSelectors, err := validatePolicy("globals", c.Globals, false)
 	if err != nil {
 		return err
+	}
+	if len(globalSelectors) > 1 {
+		return errors.New("globals must contain a single selector")
+	}
+	c.Globals.CompiledSelectors = globalSelectors
+	globalLabels := make(map[string]struct{})
+	if len(globalSelectors) == 1 {
+		for _, matcher := range globalSelectors[0] {
+			globalLabels[matcher.Name] = struct{}{}
+		}
 	}
 	if len(c.Scopes) == 0 {
 		return errors.New("at least one scope is required")
@@ -191,15 +265,19 @@ func (c *Config) validate() error {
 		if !scopeNamePattern.MatchString(name) {
 			return fmt.Errorf("scope name %q must match %s", name, scopeNamePattern)
 		}
-		scopeLabels, err := validatePolicy("scope "+name, scope, true)
+		scopeSelectors, err := validatePolicy("scope "+name, scope, true)
 		if err != nil {
 			return err
 		}
-		for label := range scopeLabels {
-			if _, exists := globalLabels[label]; exists {
-				return fmt.Errorf("scope %q redefines global matcher label %q", name, label)
+		for _, selector := range scopeSelectors {
+			for _, matcher := range selector {
+				if _, exists := globalLabels[matcher.Name]; exists {
+					return fmt.Errorf("scope %q redefines global matcher label %q", name, matcher.Name)
+				}
 			}
 		}
+		scope.CompiledSelectors = scopeSelectors
+		c.Scopes[name] = scope
 	}
 	if len(c.Principals) == 0 {
 		return errors.New("at least one principal is required")
@@ -238,12 +316,56 @@ func validateBackend(name string, backend *BackendConfig) error {
 	return nil
 }
 
-func validatePolicy(name string, policy PolicyConfig, required bool) (map[string]struct{}, error) {
-	if required && len(policy.Matchers) == 0 {
-		return nil, fmt.Errorf("%s must contain at least one matcher", name)
+func validatePolicy(name string, policy PolicyConfig, required bool) ([][]*labels.Matcher, error) {
+	if len(policy.Selectors) != 0 && len(policy.LegacyMatchers) != 0 {
+		return nil, fmt.Errorf("%s cannot mix selector syntax and legacy matchers", name)
 	}
-	seen := make(map[string]struct{}, len(policy.Matchers))
-	for i, matcher := range policy.Matchers {
+	if len(policy.Selectors) > maxPolicySelectors {
+		return nil, fmt.Errorf("%s cannot contain more than %d selectors", name, maxPolicySelectors)
+	}
+	if len(policy.LegacyMatchers) != 0 {
+		selector, err := validateLegacyMatchers(name, policy.LegacyMatchers)
+		if err != nil {
+			return nil, err
+		}
+		return [][]*labels.Matcher{selector}, nil
+	}
+	if required && len(policy.Selectors) == 0 {
+		return nil, fmt.Errorf("%s must contain at least one selector", name)
+	}
+
+	parser := promql.NewParser(promql.Options{})
+	result := make([][]*labels.Matcher, 0, len(policy.Selectors))
+	seenSelectors := make(map[string]struct{}, len(policy.Selectors))
+	for i, selector := range policy.Selectors {
+		selector = strings.TrimSpace(selector)
+		if !strings.HasPrefix(selector, "{") || !strings.HasSuffix(selector, "}") {
+			return nil, fmt.Errorf("%s selector %d must use label-selector syntax {...}", name, i)
+		}
+		matchers, err := parser.ParseMetricSelector(selector)
+		if err != nil {
+			return nil, fmt.Errorf("%s selector %d: %w", name, i, err)
+		}
+		if len(matchers) == 0 {
+			return nil, fmt.Errorf("%s selector %d must contain at least one matcher", name, i)
+		}
+		if err := validateCompiledMatchers(name, i, matchers); err != nil {
+			return nil, err
+		}
+		normalized := matcherString(matchers)
+		if _, exists := seenSelectors[normalized]; exists {
+			return nil, fmt.Errorf("%s contains duplicate selector %q", name, normalized)
+		}
+		seenSelectors[normalized] = struct{}{}
+		result = append(result, matchers)
+	}
+	return result, nil
+}
+
+func validateLegacyMatchers(name string, matchers []MatcherConfig) ([]*labels.Matcher, error) {
+	seen := make(map[string]struct{}, len(matchers))
+	result := make([]*labels.Matcher, 0, len(matchers))
+	for i, matcher := range matchers {
 		if !model.LegacyValidation.IsValidLabelName(matcher.Label) {
 			return nil, fmt.Errorf("%s matcher %d has invalid label %q", name, i, matcher.Label)
 		}
@@ -262,16 +384,39 @@ func validatePolicy(name string, policy PolicyConfig, required bool) (map[string
 		if compiledMatcher.Matches("") {
 			return nil, fmt.Errorf("%s matcher %q must not match an empty label value", name, matcher.Label)
 		}
+		result = append(result, compiledMatcher)
 	}
-	return seen, nil
+	return result, nil
 }
 
-func ParseMatcher(matcher MatcherConfig) (*labels.Matcher, error) {
-	matchType, err := parseMatchType(matcher.Operator)
-	if err != nil {
-		return nil, err
+func validateCompiledMatchers(name string, selectorIndex int, matchers []*labels.Matcher) error {
+	seen := make(map[string]struct{}, len(matchers))
+	for _, matcher := range matchers {
+		if _, exists := seen[matcher.Name]; exists {
+			return fmt.Errorf("%s selector %d contains duplicate matcher label %q", name, selectorIndex, matcher.Name)
+		}
+		seen[matcher.Name] = struct{}{}
+		if matcher.Type != labels.MatchEqual && matcher.Type != labels.MatchRegexp {
+			return fmt.Errorf("%s selector %d matcher %q uses unsupported operator %q; only = and =~ are allowed", name, selectorIndex, matcher.Name, matcher.Type)
+		}
+		if matcher.Matches("") {
+			return fmt.Errorf("%s selector %d matcher %q must not match an empty label value", name, selectorIndex, matcher.Name)
+		}
 	}
-	return labels.NewMatcher(matchType, matcher.Label, matcher.Value)
+	return nil
+}
+
+func matcherString(matchers []*labels.Matcher) string {
+	var result strings.Builder
+	result.WriteByte('{')
+	for i, matcher := range matchers {
+		if i != 0 {
+			result.WriteByte(',')
+		}
+		result.WriteString(matcher.String())
+	}
+	result.WriteByte('}')
+	return result.String()
 }
 
 func parseMatchType(operator string) (labels.MatchType, error) {

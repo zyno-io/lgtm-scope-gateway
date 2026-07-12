@@ -17,8 +17,8 @@ a read-only organization whose datasources point through this gateway.
 2. Grafana's datasource proxy sends the authenticated username in
    `X-Grafana-User`.
 3. The gateway resolves that exact principal to a configured scope.
-4. Global and scope matchers are added to every PromQL vector selector or
-   LogQL stream selector.
+4. Each scope is an OR-list of selectors. Matchers within a selector are ANDed,
+   and the resulting policy is applied to every PromQL or LogQL selector.
 5. Only explicitly supported read endpoints are forwarded.
 
 An unknown principal, missing header, invalid query, unsupported endpoint, or
@@ -27,25 +27,21 @@ invalid configuration is denied.
 For example:
 
 ```yaml
-globals:
-  matchers:
-    - label: cluster
-      operator: "="
-      value: customer-cluster
+globals: '{environment="production"}'
 
 principals:
   alice@example.com: acme
 
 scopes:
   acme:
-    matchers:
-      - label: namespace
-        operator: "=~"
-        value: "^(?:c-acme|c-acme-nonprod)$"
+    - '{cluster="customer-cluster",namespace=~"^c-acme(?:-nonprod)?$"}'
+    - '{service_name="scribe",appId=~"^com[.]example[.]app(?:-staging)?$"}'
 ```
 
-`globals` is optional. Use it for matchers shared by every scope; when scopes
-target different clusters, put the cluster matcher in each scope instead.
+Each array item is one allowed selector branch. Array items are ORed; matchers
+inside one `{...}` selector are ANDed. `globals` is optional and is ANDed into
+every branch. When branches target different clusters, put the cluster matcher
+inside the applicable branch instead of making it global.
 
 The PromQL query:
 
@@ -56,14 +52,25 @@ sum(rate(http_requests_total[5m]))
 is sent upstream as:
 
 ```promql
-sum(rate(http_requests_total{
-  cluster="customer-cluster",
-  namespace=~"^(?:c-acme|c-acme-nonprod)$"
-}[5m]))
+sum(
+  rate(http_requests_total{
+    environment="production",
+    cluster="customer-cluster",
+    namespace=~"^c-acme(?:-nonprod)?$"
+  }[5m])
+  or
+  rate(http_requests_total{
+    environment="production",
+    service_name="scribe",
+    appId=~"^com[.]example[.]app(?:-staging)?$"
+  }[5m])
+)
 ```
 
-Existing matchers are retained. Enforced matchers are appended, so a user can
-narrow their query but cannot broaden the configured policy.
+The actual rewrite keeps the aggregation outside the union so aggregations are
+computed over all allowed series. Existing matchers are retained, so a user can
+narrow a query but cannot broaden the configured policy. Raw Loki log queries
+are executed once per branch and merged with duplicate entries removed.
 
 Selector-free constant expressions are forwarded unchanged because they cannot
 read series or streams. Grafana uses these expressions for datasource health
@@ -82,9 +89,10 @@ Published container images are available from
 `ghcr.io/zyno-io/lgtm-scope-gateway`. The `main` tag tracks the default branch;
 version tags and `latest` are published when a `v*` Git tag is pushed.
 
-Configuration is strict: unknown YAML fields, duplicate matcher labels, a scope
-that redefines a global label, invalid regular expressions, missing principals,
-and secrets shorter than 32 bytes prevent startup.
+Configuration is strict: unknown YAML fields, duplicate matcher labels or
+selectors, more than eight branches, a scope branch that redefines a global
+label, invalid regular expressions, missing principals, and secrets shorter
+than 32 bytes prevent startup.
 
 Requests also have bounded body and query sizes, a timeout, and a per-scope
 concurrency limit. The concurrency limit is shared by all principals mapped to
@@ -170,6 +178,13 @@ Loki:
 - label-name and label-value discovery;
 - index statistics and volume queries;
 - readiness and build information.
+
+For scopes with multiple selector branches, raw log queries and label discovery
+are fanned out and merged within a 64 MiB response budget. Loki index statistics
+and volume endpoints are denied for multi-branch scopes because summing branch
+responses would double-count streams that match more than one branch.
+`absent_over_time` is also denied for multi-branch PromQL and LogQL policies;
+branch-wise absence is not equivalent to absence across the allowed union.
 
 Writes, remote read, rules, alerts, configuration, administration, profiling,
 live tail, detected fields, patterns, and unknown endpoints are denied. Features

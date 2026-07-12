@@ -26,19 +26,19 @@ func TestLoadValidConfiguration(t *testing.T) {
 
 func TestLoadAllowsEmptyGlobals(t *testing.T) {
 	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
-	contents := strings.Replace(validConfig, "globals:\n  matchers:\n    - label: cluster\n      operator: \"=\"\n      value: customer-cluster\n", "", 1)
+	contents := strings.Replace(validConfig, "globals: '{cluster=\"customer-cluster\"}'\n", "", 1)
 	cfg, err := loadTestConfig(t, contents)
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if len(cfg.Globals.Matchers) != 0 {
-		t.Fatalf("global matcher count = %d, want 0", len(cfg.Globals.Matchers))
+	if len(cfg.Globals.CompiledSelectors) != 0 {
+		t.Fatalf("global selector count = %d, want 0", len(cfg.Globals.CompiledSelectors))
 	}
 }
 
 func TestLoadRejectsScopeThatRedefinesGlobal(t *testing.T) {
 	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
-	contents := strings.Replace(validConfig, "      - label: namespace", "      - label: cluster", 1)
+	contents := strings.Replace(validConfig, "{namespace=~", "{cluster=~", 1)
 	_, err := loadTestConfig(t, contents)
 	if err == nil || !strings.Contains(err.Error(), "redefines global matcher") {
 		t.Fatalf("Load() error = %v, want global redefinition error", err)
@@ -90,7 +90,7 @@ func TestLoadRejectsMatchersThatCanMatchMissingLabels(t *testing.T) {
 
 func TestLoadRejectsNegativeEnforcementMatchers(t *testing.T) {
 	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
-	contents := strings.Replace(validConfig, "operator: \"=~\"", "operator: \"!=\"", 1)
+	contents := strings.Replace(validConfig, "namespace=~", "namespace!=", 1)
 	_, err := loadTestConfig(t, contents)
 	if err == nil || !strings.Contains(err.Error(), "only = and =~ are allowed") {
 		t.Fatalf("Load() error = %v, want unsupported enforcement operator error", err)
@@ -124,6 +124,46 @@ func TestLoadRejectsUnsafeBackendPathPrefixes(t *testing.T) {
 	}
 }
 
+func TestLoadAcceptsLegacyMatcherMapping(t *testing.T) {
+	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
+	contents := strings.Replace(validConfig, "  acme:\n    - '{namespace=~\"^(?:c-acme|c-acme-nonprod)$\"}'\n    - '{service_name=\"scribe\",appId=~\"^com[.]example[.]app(?:-staging)?$\"}'", "  acme:\n    matchers:\n      - label: namespace\n        operator: '=~'\n        value: '^(?:c-acme|c-acme-nonprod)$'", 1)
+	if _, err := loadTestConfig(t, contents); err != nil {
+		t.Fatalf("Load() legacy configuration error = %v", err)
+	}
+}
+
+func TestLoadRejectsInvalidSelectorPolicies(t *testing.T) {
+	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
+	tests := []struct {
+		name    string
+		from    string
+		to      string
+		message string
+	}{
+		{name: "duplicate selector", from: "    - '{service_name=\"scribe\",appId=~\"^com[.]example[.]app(?:-staging)?$\"}'", to: "    - '{namespace=~\"^(?:c-acme|c-acme-nonprod)$\"}'", message: "duplicate selector"},
+		{name: "non selector syntax", from: "'{namespace=~\"^(?:c-acme|c-acme-nonprod)$\"}'", to: "'namespace=acme'", message: "label-selector syntax"},
+		{name: "global branches", from: "globals: '{cluster=\"customer-cluster\"}'", to: "globals:\n  - '{cluster=\"customer-cluster\"}'\n  - '{region=\"us-east\"}'", message: "single selector"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			contents := strings.Replace(validConfig, test.from, test.to, 1)
+			_, err := loadTestConfig(t, contents)
+			if err == nil || !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("Load() error = %v, want %q", err, test.message)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsUnknownLegacyMatcherFields(t *testing.T) {
+	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
+	contents := strings.Replace(validConfig, "  acme:\n    - '{namespace=~\"^(?:c-acme|c-acme-nonprod)$\"}'\n    - '{service_name=\"scribe\",appId=~\"^com[.]example[.]app(?:-staging)?$\"}'", "  acme:\n    matchers:\n      - label: namespace\n        operator: '=~'\n        value: 'c-acme.*'\n        typo: true", 1)
+	_, err := loadTestConfig(t, contents)
+	if err == nil || !strings.Contains(err.Error(), "unknown matcher field") {
+		t.Fatalf("Load() error = %v, want unknown matcher field error", err)
+	}
+}
+
 func loadTestConfig(t *testing.T, contents string) (*Config, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
@@ -133,26 +173,21 @@ func loadTestConfig(t *testing.T, contents string) (*Config, error) {
 	return Load(path)
 }
 
-const validConfig = "\n" +
-	"authentication:\n" +
-	"  token_env: TEST_GATEWAY_TOKEN\n" +
-	"backends:\n" +
-	"  loki:\n" +
-	"    upstream: http://loki.example\n" +
-	"  mimir:\n" +
-	"    upstream: http://mimir.example/prometheus\n" +
-	"globals:\n" +
-	"  matchers:\n" +
-	"    - label: cluster\n" +
-	"      operator: \"=\"\n" +
-	"      value: customer-cluster\n" +
-	"principals:\n" +
-	"  alice@example.com: acme\n" +
-	"scopes:\n" +
-	"  acme:\n" +
-	"    matchers:\n" +
-	"      - label: namespace\n" +
-	"        operator: \"=~\"\n" +
-	"        value: \"^(?:c-acme|c-acme-nonprod)$\"\n"
+const validConfig = `
+authentication:
+  token_env: TEST_GATEWAY_TOKEN
+backends:
+  loki:
+    upstream: http://loki.example
+  mimir:
+    upstream: http://mimir.example/prometheus
+globals: '{cluster="customer-cluster"}'
+principals:
+  alice@example.com: acme
+scopes:
+  acme:
+    - '{namespace=~"^(?:c-acme|c-acme-nonprod)$"}'
+    - '{service_name="scribe",appId=~"^com[.]example[.]app(?:-staging)?$"}'
+`
 
 const testToken = "0123456789abcdef0123456789abcdef"

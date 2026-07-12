@@ -13,25 +13,31 @@ type Resolver struct {
 }
 
 type Resolved struct {
-	Name     string
-	Matchers []*labels.Matcher
+	Name      string
+	Selectors [][]*labels.Matcher
 }
 
 func NewResolver(cfg *config.Config) (*Resolver, error) {
-	globals, err := buildMatchers(cfg.Globals.Matchers)
-	if err != nil {
-		return nil, fmt.Errorf("build global matchers: %w", err)
+	var globals []*labels.Matcher
+	if len(cfg.Globals.CompiledSelectors) == 1 {
+		globals = cfg.Globals.CompiledSelectors[0]
 	}
 	scopes := make(map[string]Resolved, len(cfg.Scopes))
 	for name, scope := range cfg.Scopes {
-		scopeMatchers, err := buildMatchers(scope.Matchers)
-		if err != nil {
-			return nil, fmt.Errorf("build scope %q matchers: %w", name, err)
+		if len(scope.CompiledSelectors) == 0 {
+			return nil, fmt.Errorf("scope %q has no compiled selectors", name)
 		}
-		combined := make([]*labels.Matcher, 0, len(globals)+len(scopeMatchers))
-		combined = append(combined, cloneMatchers(globals)...)
-		combined = append(combined, scopeMatchers...)
-		scopes[name] = Resolved{Name: name, Matchers: combined}
+		selectors := make([][]*labels.Matcher, 0, len(scope.CompiledSelectors))
+		for _, scopeMatchers := range scope.CompiledSelectors {
+			if len(scopeMatchers) == 0 {
+				return nil, fmt.Errorf("scope %q contains an empty compiled selector", name)
+			}
+			combined := make([]*labels.Matcher, 0, len(globals)+len(scopeMatchers))
+			combined = append(combined, cloneMatchers(globals)...)
+			combined = append(combined, cloneMatchers(scopeMatchers)...)
+			selectors = append(selectors, combined)
+		}
+		scopes[name] = Resolved{Name: name, Selectors: selectors}
 	}
 
 	principals := make(map[string]Resolved, len(cfg.Principals))
@@ -40,7 +46,7 @@ func NewResolver(cfg *config.Config) (*Resolver, error) {
 		if !exists {
 			return nil, fmt.Errorf("principal %q references unknown scope %q", principal, scopeName)
 		}
-		principals[principal] = Resolved{Name: scope.Name, Matchers: cloneMatchers(scope.Matchers)}
+		principals[principal] = Resolved{Name: scope.Name, Selectors: cloneSelectors(scope.Selectors)}
 	}
 	return &Resolver{principals: principals}, nil
 }
@@ -50,20 +56,16 @@ func (r *Resolver) Resolve(principal string) (Resolved, bool) {
 	if !ok {
 		return Resolved{}, false
 	}
-	resolved.Matchers = cloneMatchers(resolved.Matchers)
+	resolved.Selectors = cloneSelectors(resolved.Selectors)
 	return resolved, true
 }
 
-func buildMatchers(values []config.MatcherConfig) ([]*labels.Matcher, error) {
-	result := make([]*labels.Matcher, 0, len(values))
+func cloneSelectors(values [][]*labels.Matcher) [][]*labels.Matcher {
+	result := make([][]*labels.Matcher, 0, len(values))
 	for _, value := range values {
-		matcher, err := config.ParseMatcher(value)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, matcher)
+		result = append(result, cloneMatchers(value))
 	}
-	return result, nil
+	return result
 }
 
 func cloneMatchers(values []*labels.Matcher) []*labels.Matcher {

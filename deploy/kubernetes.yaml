@@ -19,19 +19,11 @@ data:
         upstream: http://loki-gateway.lgtm.svc.cluster.local
       mimir:
         upstream: http://mimir-gateway.lgtm.svc.cluster.local/prometheus
-    globals:
-      matchers:
-        - label: cluster
-          operator: "="
-          value: s24-ova-cushost-k3s-0
     principals:
       alice@customer.example: example-customer
     scopes:
       example-customer:
-        matchers:
-          - label: namespace
-            operator: "=~"
-            value: "^(?:c-example|c-example-nonprod)$"
+        - '{cluster="customer-cluster",namespace=~"^c-example(?:-nonprod)?$"}'
 ---
 apiVersion: apps/v1
 kind: Deployment
