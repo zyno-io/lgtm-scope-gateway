@@ -19,6 +19,9 @@ func TestLoadValidConfiguration(t *testing.T) {
 	if cfg.Authentication.Token != testToken {
 		t.Fatal("authentication token was not loaded from the environment")
 	}
+	if cfg.Authentication.OrganizationHeader != "X-Grafana-Org-Id" {
+		t.Fatalf("OrganizationHeader = %q, want X-Grafana-Org-Id", cfg.Authentication.OrganizationHeader)
+	}
 	if cfg.Backends.Mimir.URL.Path != "/prometheus" {
 		t.Fatalf("Mimir upstream path = %q, want /prometheus", cfg.Backends.Mimir.URL.Path)
 	}
@@ -51,6 +54,36 @@ func TestLoadRejectsUnknownPrincipalScope(t *testing.T) {
 	_, err := loadTestConfig(t, contents)
 	if err == nil || !strings.Contains(err.Error(), "unknown scope") {
 		t.Fatalf("Load() error = %v, want unknown scope error", err)
+	}
+}
+
+func TestLoadAcceptsOrganizationOnlyMapping(t *testing.T) {
+	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
+	contents := strings.Replace(validConfig, "principals:\n  alice@example.com: acme\n", "organizations:\n  \"42\": acme\n", 1)
+	if _, err := loadTestConfig(t, contents); err != nil {
+		t.Fatalf("Load() organization-only configuration error = %v", err)
+	}
+}
+
+func TestLoadRejectsInvalidOrganizations(t *testing.T) {
+	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
+	tests := []struct {
+		name    string
+		mapping string
+		message string
+	}{
+		{name: "non numeric ID", mapping: "customer: acme", message: "positive decimal"},
+		{name: "zero ID", mapping: "\"0\": acme", message: "positive decimal"},
+		{name: "unknown scope", mapping: "\"42\": missing", message: "unknown scope"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			contents := strings.Replace(validConfig, "principals:\n  alice@example.com: acme\n", "organizations:\n  "+test.mapping+"\n", 1)
+			_, err := loadTestConfig(t, contents)
+			if err == nil || !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("Load() error = %v, want %q", err, test.message)
+			}
+		})
 	}
 }
 
@@ -100,6 +133,15 @@ func TestLoadRejectsNegativeEnforcementMatchers(t *testing.T) {
 func TestLoadRejectsCaseInsensitiveHeaderCollision(t *testing.T) {
 	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
 	contents := strings.Replace(validConfig, "token_env: TEST_GATEWAY_TOKEN", "token_env: TEST_GATEWAY_TOKEN\n  identity_header: X-Test\n  token_header: x-test", 1)
+	_, err := loadTestConfig(t, contents)
+	if err == nil || !strings.Contains(err.Error(), "must be different") {
+		t.Fatalf("Load() error = %v, want header collision error", err)
+	}
+}
+
+func TestLoadRejectsOrganizationHeaderCollision(t *testing.T) {
+	t.Setenv("TEST_GATEWAY_TOKEN", testToken)
+	contents := strings.Replace(validConfig, "token_env: TEST_GATEWAY_TOKEN", "token_env: TEST_GATEWAY_TOKEN\n  organization_header: x-grafana-user", 1)
 	_, err := loadTestConfig(t, contents)
 	if err == nil || !strings.Contains(err.Error(), "must be different") {
 		t.Fatalf("Load() error = %v, want header collision error", err)

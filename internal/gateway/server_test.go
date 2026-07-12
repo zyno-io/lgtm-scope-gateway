@@ -33,6 +33,8 @@ func TestMimirQueryIsScopedAndSensitiveHeadersAreRemoved(t *testing.T) {
 	request.Header.Set("Cookie", "session=must-not-leak")
 	request.Header.Set("Proxy-Authorization", "must-not-leak")
 	request.Header.Set("X-Grafana-Org-Id", "1")
+	request.Header.Set("X-Grafana-Id", "signed-identity-must-not-leak")
+	request.Header.Set("X-Grafana-Referer", "dashboard-must-not-leak")
 	request.Header.Set("X-Scope-OrgID", "attacker-controlled")
 	response := httptest.NewRecorder()
 
@@ -55,6 +57,11 @@ func TestMimirQueryIsScopedAndSensitiveHeadersAreRemoved(t *testing.T) {
 	for _, header := range strippedUpstreamHeaders {
 		if captured.headers.Get(header) != "" {
 			t.Fatalf("header %s reached upstream", header)
+		}
+	}
+	for header := range captured.headers {
+		if strings.HasPrefix(strings.ToLower(header), "x-grafana-") {
+			t.Fatalf("Grafana context header %s reached upstream", header)
 		}
 	}
 	if captured.headers.Get("X-LGTM-Scope") != "acme" {
@@ -85,6 +92,76 @@ func TestLokiQueryIsScoped(t *testing.T) {
 	if !strings.Contains(rewritten, "cluster=\"customer-cluster\"") ||
 		!strings.Contains(rewritten, "namespace=~\"^(?:c-acme|c-acme-nonprod)$\"") {
 		t.Fatalf("rewritten query = %q", rewritten)
+	}
+}
+
+func TestMappedOrganizationTakesPrecedenceOverPrincipal(t *testing.T) {
+	gateway, captures := newTestGatewayWithPolicy(t, `
+principals:
+  admin@example.com: internal
+organizations:
+  "42": customer
+scopes:
+  internal:
+    - '{cluster="internal"}'
+  customer:
+    - '{cluster="customer"}'
+`, nil)
+	request := httptest.NewRequest(http.MethodGet, "/mimir/api/v1/query?query=up", nil)
+	authorizeRequest(request, "admin@example.com")
+	request.Header.Set("X-Grafana-Org-Id", "42")
+	response := httptest.NewRecorder()
+
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	captured := <-captures
+	query := captured.query.Get("query")
+	if !strings.Contains(query, `cluster="customer"`) || strings.Contains(query, `cluster="internal"`) {
+		t.Fatalf("rewritten query = %q, want customer organization scope", query)
+	}
+	if captured.headers.Get("X-Grafana-Org-Id") != "" {
+		t.Fatal("Grafana organization header reached upstream")
+	}
+}
+
+func TestMappedOrganizationDoesNotRequireUserHeader(t *testing.T) {
+	gateway, _ := newTestGatewayWithPolicy(t, `
+organizations:
+  "42": customer
+scopes:
+  customer:
+    - '{cluster="customer"}'
+`, nil)
+	request := httptest.NewRequest(http.MethodGet, "/mimir/api/v1/query?query=up", nil)
+	request.Header.Set("X-LGTM-Gateway-Token", testGatewayToken)
+	request.Header.Set("X-Grafana-Org-Id", "42")
+	response := httptest.NewRecorder()
+
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+}
+
+func TestDuplicateOrganizationHeadersAreDenied(t *testing.T) {
+	gateway, _ := newTestGatewayWithPolicy(t, `
+organizations:
+  "42": customer
+scopes:
+  customer:
+    - '{cluster="customer"}'
+`, nil)
+	request := httptest.NewRequest(http.MethodGet, "/mimir/api/v1/query?query=up", nil)
+	request.Header.Set("X-LGTM-Gateway-Token", testGatewayToken)
+	request.Header.Add("X-Grafana-Org-Id", "42")
+	request.Header.Add("X-Grafana-Org-Id", "42")
+	response := httptest.NewRecorder()
+
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", response.Code)
 	}
 }
 

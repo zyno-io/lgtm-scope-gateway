@@ -21,6 +21,8 @@ data:
         upstream: http://mimir-gateway.lgtm.svc.cluster.local/prometheus
     principals:
       alice@customer.example: example-customer
+    organizations:
+      "42": example-customer
     scopes:
       example-customer:
         - '{cluster="customer-cluster",namespace=~"^c-example(?:-nonprod)?$"}'

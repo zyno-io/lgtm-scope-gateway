@@ -8,21 +8,23 @@ LGTM Scope Gateway is a fail-closed, read-only reverse proxy that enforces
 label-based access policies on Grafana Loki and Grafana Mimir queries.
 
 It is intended for a shared Grafana OSS installation where trusted users have
-direct datasources in an internal Grafana organization and external users share
-a read-only organization whose datasources point through this gateway.
+direct datasources in an internal Grafana organization and customer
+organizations have datasources that point through this gateway.
 
 ## How it works
 
 1. Grafana authenticates to the gateway with a shared secret header.
-2. Grafana's datasource proxy sends the authenticated username in
+2. Grafana's datasource proxy sends its numeric organization ID in
+   `X-Grafana-Org-Id` and, when enabled, the authenticated username in
    `X-Grafana-User`.
-3. The gateway resolves that exact principal to a configured scope.
+3. The gateway resolves a mapped organization to a configured scope. If the
+   organization is not mapped, it falls back to an exact principal mapping.
 4. Each scope is an OR-list of selectors. Matchers within a selector are ANDed,
    and the resulting policy is applied to every PromQL or LogQL selector.
 5. Only explicitly supported read endpoints are forwarded.
 
-An unknown principal, missing header, invalid query, unsupported endpoint, or
-invalid configuration is denied.
+An unmapped request, missing authentication context, invalid query, unsupported
+endpoint, or invalid configuration is denied.
 
 For example:
 
@@ -31,6 +33,9 @@ globals: '{environment="production"}'
 
 principals:
   alice@example.com: acme
+
+organizations:
+  "42": acme
 
 scopes:
   acme:
@@ -91,26 +96,32 @@ version tags and `latest` are published when a `v*` Git tag is pushed.
 
 Configuration is strict: unknown YAML fields, duplicate matcher labels or
 selectors, more than eight branches, a scope branch that redefines a global
-label, invalid regular expressions, missing principals, and secrets shorter
-than 32 bytes prevent startup.
+label, invalid regular expressions, missing identity mappings, and secrets
+shorter than 32 bytes prevent startup.
 
 Requests also have bounded body and query sizes, a timeout, and a per-scope
-concurrency limit. The concurrency limit is shared by all principals mapped to
-the same scope so one customer cannot monopolize the upstream query workers.
+concurrency limit. The concurrency limit is shared by all principals and
+organizations mapped to the same scope so one customer cannot monopolize the
+upstream query workers.
 
 Supported enforcement operators are `=` and `=~`. Equality values cannot be
 empty, and regular expressions cannot match an empty value. This guarantees
 that data without the protected label cannot pass an enforced matcher.
 Principals are case-sensitive exact matches because the value is a Grafana
-username, not a free-form email address.
+username, not a free-form email address. Organization keys are quoted positive
+decimal Grafana organization IDs. A mapped organization takes precedence over
+a principal mapping; this gives an administrator the scope of the organization
+currently selected in Grafana. An unmapped organization falls back to the
+principal mapping, preserving user-scoped deployments.
 
 Configuration is loaded at startup. Restart the process after changing
-principals, scopes, upstreams, or the shared token. The Kubernetes example is
-annotated for automatic restart when Stakater Reloader is installed.
+principals, organizations, scopes, upstreams, or the shared token. The
+Kubernetes example is annotated for automatic restart when Stakater Reloader
+is installed.
 
 ## Grafana
 
-Enable user forwarding:
+Enable user forwarding when using `principals` mappings:
 
 ```yaml
 grafana.ini:
@@ -124,7 +135,7 @@ Provision the external organization's datasources through the gateway:
 datasources:
   - name: Loki
     uid: loki
-    orgId: 1
+    orgId: 42
     type: loki
     access: proxy
     url: http://lgtm-scope-gateway:8080/loki
@@ -135,7 +146,7 @@ datasources:
 
   - name: Mimir
     uid: prom
-    orgId: 1
+    orgId: 42
     type: prometheus
     access: proxy
     url: http://lgtm-scope-gateway:8080/mimir
@@ -153,12 +164,16 @@ before proxying. Loki's datasource adds its own `/loki/api/v1/...` path.
 
 The gateway must not be internet-facing. Restrict it to Grafana with Kubernetes
 NetworkPolicy or equivalent firewall rules. The shared token proves the request
-came through the configured datasource; `X-Grafana-User` selects the scope.
+came through the configured datasource; `X-Grafana-Org-Id` selects a mapped
+organization scope, with `X-Grafana-User` as the optional fallback.
 
 Strip any client-supplied `X-Grafana-User` at the ingress in front of Grafana.
-The gateway removes both authentication headers before forwarding upstream.
-It also strips cookies, authorization headers, Grafana organization headers,
-and `X-Scope-OrgID` so callers cannot influence an upstream backend tenant.
+Only let Grafana's authenticated organization context populate
+`X-Grafana-Org-Id`. The gateway removes its token, identity, and organization
+headers before forwarding upstream. It also strips every other
+`X-Grafana-*` context header (including Grafana's signed identity JWT), cookies,
+authorization headers, and `X-Scope-OrgID` so identity metadata cannot leak and
+callers cannot influence an upstream backend tenant.
 
 ## Allowed APIs
 
@@ -197,7 +212,8 @@ can be added only after their request or response can be scoped safely.
 - `GET /metrics`
 
 Query text is deliberately excluded from logs. Audit logs include identity,
-resolved scope, backend, endpoint, response status, and duration.
+Grafana organization ID, resolved scope, backend, endpoint, response status,
+and duration.
 
 ## Development
 

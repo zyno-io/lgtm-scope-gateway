@@ -142,7 +142,7 @@ func (s *Server) serve(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	identity, scope, ok := s.authorize(request)
+	identity, organization, scope, ok := s.authorize(request)
 	if !ok {
 		s.metrics.requests.WithLabelValues(backend, "denied").Inc()
 		s.logger.Warn("request denied", "backend", backend, "method", request.Method, "path", trimmedPath, "remote", request.RemoteAddr)
@@ -164,7 +164,7 @@ func (s *Server) serve(w http.ResponseWriter, request *http.Request) {
 	}
 	if err != nil {
 		s.metrics.requests.WithLabelValues(backend, "rejected").Inc()
-		s.logger.Info("request rejected", "backend", backend, "scope", scope.Name, "identity", identity, "method", request.Method, "path", trimmedPath, "error", err)
+		s.logger.Info("request rejected", "backend", backend, "scope", scope.Name, "identity", identity, "organization", organization, "method", request.Method, "path", trimmedPath, "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -175,8 +175,14 @@ func (s *Server) serve(w http.ResponseWriter, request *http.Request) {
 	request.URL.RawPath = ""
 	request.Header.Del(s.cfg.Authentication.TokenHeader)
 	request.Header.Del(s.cfg.Authentication.IdentityHeader)
+	request.Header.Del(s.cfg.Authentication.OrganizationHeader)
 	for _, header := range strippedUpstreamHeaders {
 		request.Header.Del(header)
+	}
+	for header := range request.Header {
+		if strings.HasPrefix(strings.ToLower(header), "x-grafana-") {
+			request.Header.Del(header)
+		}
 	}
 	request.Header.Set("X-LGTM-Scope", scope.Name)
 
@@ -199,7 +205,7 @@ func (s *Server) serve(w http.ResponseWriter, request *http.Request) {
 	}
 	s.metrics.requests.WithLabelValues(backend, outcome).Inc()
 	s.metrics.duration.WithLabelValues(backend).Observe(time.Since(started).Seconds())
-	s.logger.Info("request complete", "backend", backend, "scope", scope.Name, "identity", identity, "method", request.Method, "path", trimmedPath, "status", status, "duration_ms", time.Since(started).Milliseconds())
+	s.logger.Info("request complete", "backend", backend, "scope", scope.Name, "identity", identity, "organization", organization, "method", request.Method, "path", trimmedPath, "status", status, "duration_ms", time.Since(started).Milliseconds())
 }
 
 func (s *Server) acquireScope(scope string) bool {
@@ -232,23 +238,37 @@ func (s *Server) route(path string) (string, string, *httputil.ReverseProxy) {
 	return "", "", nil
 }
 
-func (s *Server) authorize(request *http.Request) (string, policy.Resolved, bool) {
+func (s *Server) authorize(request *http.Request) (string, string, policy.Resolved, bool) {
 	tokens := request.Header.Values(s.cfg.Authentication.TokenHeader)
 	identities := request.Header.Values(s.cfg.Authentication.IdentityHeader)
-	if len(tokens) != 1 || len(identities) != 1 {
-		return "", policy.Resolved{}, false
+	organizations := request.Header.Values(s.cfg.Authentication.OrganizationHeader)
+	if len(tokens) != 1 || len(identities) > 1 || len(organizations) > 1 {
+		return "", "", policy.Resolved{}, false
 	}
 	providedToken := sha256.Sum256([]byte(tokens[0]))
 	expectedToken := sha256.Sum256([]byte(s.cfg.Authentication.Token))
 	if subtle.ConstantTimeCompare(providedToken[:], expectedToken[:]) != 1 {
-		return "", policy.Resolved{}, false
+		return "", "", policy.Resolved{}, false
 	}
-	identity := strings.TrimSpace(identities[0])
-	if identity == "" || identity != identities[0] {
-		return "", policy.Resolved{}, false
+	var identity string
+	if len(identities) == 1 {
+		identity = strings.TrimSpace(identities[0])
+		if identity == "" || identity != identities[0] {
+			return "", "", policy.Resolved{}, false
+		}
 	}
-	resolved, ok := s.resolver.Resolve(identity)
-	return identity, resolved, ok
+	var organization string
+	if len(organizations) == 1 {
+		organization = strings.TrimSpace(organizations[0])
+		if organization == "" || organization != organizations[0] {
+			return "", "", policy.Resolved{}, false
+		}
+	}
+	if identity == "" && organization == "" {
+		return "", "", policy.Resolved{}, false
+	}
+	resolved, ok := s.resolver.Resolve(identity, organization)
+	return identity, organization, resolved, ok
 }
 
 func (s *Server) rewriteRequest(backend, path, method string, parameters *requestParameters, enforced [][]*labels.Matcher) (rewritePlan, error) {

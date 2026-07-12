@@ -9,7 +9,8 @@ import (
 )
 
 type Resolver struct {
-	principals map[string]Resolved
+	principals    map[string]Resolved
+	organizations map[string]Resolved
 }
 
 type Resolved struct {
@@ -48,11 +49,26 @@ func NewResolver(cfg *config.Config) (*Resolver, error) {
 		}
 		principals[principal] = Resolved{Name: scope.Name, Selectors: cloneSelectors(scope.Selectors)}
 	}
-	return &Resolver{principals: principals}, nil
+	organizations := make(map[string]Resolved, len(cfg.Organizations))
+	for organization, scopeName := range cfg.Organizations {
+		scope, exists := scopes[scopeName]
+		if !exists {
+			return nil, fmt.Errorf("organization %q references unknown scope %q", organization, scopeName)
+		}
+		organizations[organization] = Resolved{Name: scope.Name, Selectors: cloneSelectors(scope.Selectors)}
+	}
+	return &Resolver{principals: principals, organizations: organizations}, nil
 }
 
-func (r *Resolver) Resolve(principal string) (Resolved, bool) {
-	resolved, ok := r.principals[principal]
+// Resolve gives an explicitly mapped Grafana organization precedence over a
+// principal mapping. This lets an administrator who belongs to several
+// organizations receive the scope of the organization currently selected in
+// Grafana. An unmapped organization falls back to the exact principal mapping.
+func (r *Resolver) Resolve(principal, organization string) (Resolved, bool) {
+	resolved, ok := r.organizations[organization]
+	if !ok {
+		resolved, ok = r.principals[principal]
+	}
 	if !ok {
 		return Resolved{}, false
 	}

@@ -18,21 +18,23 @@ import (
 )
 
 const (
-	defaultIdentityHeader  = "X-Grafana-User"
-	defaultTokenHeader     = "X-LGTM-Gateway-Token"
-	defaultTokenEnv        = "LGTM_GATEWAY_TOKEN"
-	defaultListenAddress   = ":8080"
-	defaultRequestTimeout  = 60 * time.Second
-	defaultShutdownTimeout = 10 * time.Second
-	defaultMaxBodyBytes    = int64(1 << 20)
-	defaultMaxQueryBytes   = 64 << 10
-	defaultMaxConcurrency  = 8
-	minimumTokenBytes      = 32
-	maxPolicySelectors     = 8
+	defaultIdentityHeader     = "X-Grafana-User"
+	defaultOrganizationHeader = "X-Grafana-Org-Id"
+	defaultTokenHeader        = "X-LGTM-Gateway-Token"
+	defaultTokenEnv           = "LGTM_GATEWAY_TOKEN"
+	defaultListenAddress      = ":8080"
+	defaultRequestTimeout     = 60 * time.Second
+	defaultShutdownTimeout    = 10 * time.Second
+	defaultMaxBodyBytes       = int64(1 << 20)
+	defaultMaxQueryBytes      = 64 << 10
+	defaultMaxConcurrency     = 8
+	minimumTokenBytes         = 32
+	maxPolicySelectors        = 8
 )
 
 var scopeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 var pathPrefixPattern = regexp.MustCompile(`^/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*$`)
+var organizationIDPattern = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 
 type Config struct {
 	Server         ServerConfig            `yaml:"server"`
@@ -40,6 +42,7 @@ type Config struct {
 	Backends       BackendsConfig          `yaml:"backends"`
 	Globals        PolicyConfig            `yaml:"globals"`
 	Principals     map[string]string       `yaml:"principals"`
+	Organizations  map[string]string       `yaml:"organizations"`
 	Scopes         map[string]PolicyConfig `yaml:"scopes"`
 }
 
@@ -53,10 +56,11 @@ type ServerConfig struct {
 }
 
 type AuthenticationConfig struct {
-	IdentityHeader string `yaml:"identity_header"`
-	TokenHeader    string `yaml:"token_header"`
-	TokenEnv       string `yaml:"token_env"`
-	Token          string `yaml:"-"`
+	IdentityHeader     string `yaml:"identity_header"`
+	OrganizationHeader string `yaml:"organization_header"`
+	TokenHeader        string `yaml:"token_header"`
+	TokenEnv           string `yaml:"token_env"`
+	Token              string `yaml:"-"`
 }
 
 type BackendsConfig struct {
@@ -192,6 +196,9 @@ func (c *Config) applyDefaults() {
 	if c.Authentication.IdentityHeader == "" {
 		c.Authentication.IdentityHeader = defaultIdentityHeader
 	}
+	if c.Authentication.OrganizationHeader == "" {
+		c.Authentication.OrganizationHeader = defaultOrganizationHeader
+	}
 	if c.Authentication.TokenHeader == "" {
 		c.Authentication.TokenHeader = defaultTokenHeader
 	}
@@ -216,6 +223,9 @@ func (c *Config) validate() error {
 	if !validHeaderName(c.Authentication.IdentityHeader) {
 		return fmt.Errorf("authentication.identity_header %q is invalid", c.Authentication.IdentityHeader)
 	}
+	if !validHeaderName(c.Authentication.OrganizationHeader) {
+		return fmt.Errorf("authentication.organization_header %q is invalid", c.Authentication.OrganizationHeader)
+	}
 	if !validHeaderName(c.Authentication.TokenHeader) {
 		return fmt.Errorf("authentication.token_header %q is invalid", c.Authentication.TokenHeader)
 	}
@@ -226,8 +236,10 @@ func (c *Config) validate() error {
 	if len(c.Authentication.Token) < minimumTokenBytes {
 		return fmt.Errorf("authentication token environment variable %q must contain at least %d bytes", c.Authentication.TokenEnv, minimumTokenBytes)
 	}
-	if strings.EqualFold(c.Authentication.IdentityHeader, c.Authentication.TokenHeader) {
-		return errors.New("authentication identity and token headers must be different")
+	if strings.EqualFold(c.Authentication.IdentityHeader, c.Authentication.OrganizationHeader) ||
+		strings.EqualFold(c.Authentication.IdentityHeader, c.Authentication.TokenHeader) ||
+		strings.EqualFold(c.Authentication.OrganizationHeader, c.Authentication.TokenHeader) {
+		return errors.New("authentication identity, organization, and token headers must be different")
 	}
 
 	if err := validateBackend("loki", &c.Backends.Loki); err != nil {
@@ -279,8 +291,8 @@ func (c *Config) validate() error {
 		scope.CompiledSelectors = scopeSelectors
 		c.Scopes[name] = scope
 	}
-	if len(c.Principals) == 0 {
-		return errors.New("at least one principal is required")
+	if len(c.Principals) == 0 && len(c.Organizations) == 0 {
+		return errors.New("at least one principal or organization is required")
 	}
 	for principal, scope := range c.Principals {
 		if principal != strings.TrimSpace(principal) || !validHeaderValue(principal) {
@@ -288,6 +300,14 @@ func (c *Config) validate() error {
 		}
 		if _, exists := c.Scopes[scope]; !exists {
 			return fmt.Errorf("principal %q references unknown scope %q", principal, scope)
+		}
+	}
+	for organization, scope := range c.Organizations {
+		if !organizationIDPattern.MatchString(organization) {
+			return fmt.Errorf("organization %q must be a positive decimal Grafana organization ID", organization)
+		}
+		if _, exists := c.Scopes[scope]; !exists {
+			return fmt.Errorf("organization %q references unknown scope %q", organization, scope)
 		}
 	}
 	return nil
